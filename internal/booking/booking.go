@@ -36,37 +36,39 @@ const (
 )
 
 type Booking struct {
-	ID           int64      `json:"id"`
-	Code         string     `json:"code"`
-	SessionID    int64      `json:"sessionId"`
-	Discipline   string     `json:"discipline"`
-	Slug         string     `json:"slug"`
-	CoachName    *string    `json:"coachName"`
-	StartsAt     time.Time  `json:"startsAt"`
-	EndsAt       time.Time  `json:"endsAt"`
-	Date         string     `json:"date"`
-	Start        string     `json:"start"`
-	End          string     `json:"end"`
-	UserID       *int64     `json:"userId"`
-	Name         string     `json:"name"`
-	Email        string     `json:"email"`
-	Phone        string     `json:"phone"`
-	Status       string     `json:"status"`
-	Payment      string     `json:"payment"`
-	Amount       int64      `json:"amount"`
-	MembershipID *int64     `json:"membershipId"`
-	OrderID      *int64     `json:"orderId"`
-	Notes        string     `json:"notes"`
-	CancelledAt  *time.Time `json:"cancelledAt"`
-	CreatedAt    time.Time  `json:"createdAt"`
-	CanCancel    bool       `json:"canCancel"`
-	RefundsCredit bool      `json:"refundsCredit"`
+	ID            int64      `json:"id"`
+	Code          string     `json:"code"`
+	SessionID     int64      `json:"sessionId"`
+	Discipline    string     `json:"discipline"`
+	Slug          string     `json:"slug"`
+	CoachName     *string    `json:"coachName"`
+	StartsAt      time.Time  `json:"startsAt"`
+	EndsAt        time.Time  `json:"endsAt"`
+	Date          string     `json:"date"`
+	Start         string     `json:"start"`
+	End           string     `json:"end"`
+	UserID        *int64     `json:"userId"`
+	Name          string     `json:"name"`
+	Email         string     `json:"email"`
+	Phone         string     `json:"phone"`
+	Status        string     `json:"status"`
+	Payment       string     `json:"payment"`
+	Amount        int64      `json:"amount"`
+	MembershipID  *int64     `json:"membershipId"`
+	OrderID       *int64     `json:"orderId"`
+	Notes         string     `json:"notes"`
+	CancelledAt   *time.Time `json:"cancelledAt"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	CanCancel     bool       `json:"canCancel"`
+	RefundsCredit bool       `json:"refundsCredit"`
+	recoverable   bool       // the plan used allows getting the class back
 }
 
 const selectSQL = `SELECT b.id, b.code, b.session_id, d.name, d.slug, u.full_name, s.starts_at, s.ends_at,
-	b.user_id, b.name, b.email, b.phone, b.status, b.payment, b.amount, b.membership_id, b.order_id, b.notes, b.cancelled_at, b.created_at
+	b.user_id, b.name, b.email, b.phone, b.status, b.payment, b.amount, b.membership_id, b.order_id, b.notes, b.cancelled_at, b.created_at,
+	COALESCE(m.recover_credit, TRUE)
 	FROM bookings b JOIN class_sessions s ON s.id = b.session_id JOIN disciplines d ON d.id = s.discipline_id
-	LEFT JOIN users u ON u.id = s.coach_id`
+	LEFT JOIN users u ON u.id = s.coach_id LEFT JOIN memberships m ON m.id = b.membership_id`
 
 // abandonedHold matches seats that were held for a payment that never went through.
 const abandonedHold = `(b.status = 'cancelled' AND b.payment = 'paid' AND b.order_id IS NOT NULL
@@ -81,22 +83,23 @@ type Service struct {
 	loc         *time.Location
 	hold        time.Duration
 	cancelLimit time.Duration
+	minLead     time.Duration
 	remindAt    time.Duration
 }
 
 type Options struct {
-	Hold, CancelLimit, ReminderBefore time.Duration
+	Hold, CancelLimit, MinLead, ReminderBefore time.Duration
 }
 
 func NewService(pool *pgxpool.Pool, log *slog.Logger, sched *schedule.Service, members *membership.Service, push *notify.Service, o Options) *Service {
 	return &Service{pool: pool, log: log, sched: sched, members: members, push: push, loc: sched.Location(),
-		hold: o.Hold, cancelLimit: o.CancelLimit, remindAt: o.ReminderBefore}
+		hold: o.Hold, cancelLimit: o.CancelLimit, minLead: o.MinLead, remindAt: o.ReminderBefore}
 }
 
 func (s *Service) scan(r interface{ Scan(...any) error }) (Booking, error) {
 	var b Booking
 	err := r.Scan(&b.ID, &b.Code, &b.SessionID, &b.Discipline, &b.Slug, &b.CoachName, &b.StartsAt, &b.EndsAt,
-		&b.UserID, &b.Name, &b.Email, &b.Phone, &b.Status, &b.Payment, &b.Amount, &b.MembershipID, &b.OrderID, &b.Notes, &b.CancelledAt, &b.CreatedAt)
+		&b.UserID, &b.Name, &b.Email, &b.Phone, &b.Status, &b.Payment, &b.Amount, &b.MembershipID, &b.OrderID, &b.Notes, &b.CancelledAt, &b.CreatedAt, &b.recoverable)
 	if err != nil {
 		return b, err
 	}
@@ -104,7 +107,7 @@ func (s *Service) scan(r interface{ Scan(...any) error }) (Booking, error) {
 	b.Date, b.Start, b.End = st.Format(time.DateOnly), st.Format("15:04"), en.Format("15:04")
 	active := b.Status == StatusConfirmed || b.Status == StatusPending
 	b.CanCancel = active && b.StartsAt.After(time.Now())
-	b.RefundsCredit = b.CanCancel && b.Payment == PayPlan && time.Until(b.StartsAt) > s.cancelLimit
+	b.RefundsCredit = b.CanCancel && b.Payment == PayPlan && b.recoverable && time.Until(b.StartsAt) > s.cancelLimit
 	return b, nil
 }
 
@@ -180,7 +183,7 @@ func (s *Service) Price(ctx context.Context, q db.Querier, who *actor.Actor, se 
 		if err != nil {
 			return Quote{}, err
 		}
-		if se.UsesCredit && m.HasCredit(se.StartsAt) {
+		if se.UsesCredit && m.HasCredit(se.DisciplineID, se.StartsAt) {
 			reason := "Incluida en tu plan " + m.PlanName + "."
 			if m.CreditsLeft != nil {
 				reason = fmt.Sprintf("Usa 1 de tus %d clases del plan %s.", *m.CreditsLeft, m.PlanName)
@@ -219,18 +222,21 @@ func (s *Service) Quote(ctx context.Context, who *actor.Actor, sessionID int64, 
 	if err != nil {
 		return Quote{}, err
 	}
-	if err := s.checkBookable(se, DefaultWindowDays); err != nil {
+	if err := s.checkBookable(se, DefaultWindowDays, s.minLead); err != nil {
 		return Quote{}, err
 	}
 	return s.Price(ctx, s.pool, who, se, strings.ToLower(strings.TrimSpace(email)))
 }
 
-func (s *Service) checkBookable(se schedule.Session, windowDays int) error {
+// checkBookable: minLead is how far ahead a class must be booked (0 for staff).
+func (s *Service) checkBookable(se schedule.Session, windowDays int, minLead time.Duration) error {
 	switch {
 	case se.Status != "scheduled":
 		return apperr.Conflict("session_cancelled", "Esta clase fue cancelada. Elige otro horario.")
 	case !se.StartsAt.After(time.Now()):
 		return apperr.Conflict("session_started", "Esta clase ya comenzó. Elige otro horario.")
+	case se.StartsAt.Before(time.Now().Add(minLead)):
+		return apperr.Conflict("too_late", fmt.Sprintf("Las clases se reservan con al menos %d horas de anticipación. Elige otro horario.", int(minLead.Hours())))
 	case se.StartsAt.After(time.Now().AddDate(0, 0, windowDays+1)):
 		return apperr.Conflict("outside_window", fmt.Sprintf("Puedes reservar hasta %d días antes.", windowDays))
 	case se.Taken >= se.Capacity:
@@ -251,7 +257,7 @@ type newBooking struct {
 	MembershipID *int64
 	CreatedBy    *int64
 	Notes        string
-	SkipWindow   bool // staff can book beyond the public window
+	SkipWindow   bool // staff can book beyond the public window and on short notice
 	Force        bool // staff can overbook
 }
 
@@ -261,14 +267,14 @@ func (s *Service) insert(ctx context.Context, tx pgx.Tx, nb newBooking) (Booking
 	if err != nil {
 		return Booking{}, err
 	}
-	window := DefaultWindowDays
+	window, lead := DefaultWindowDays, s.minLead
 	if nb.SkipWindow {
-		window = 3650
+		window, lead = 3650, 0
 	}
 	if nb.Force && se.Taken >= se.Capacity {
 		se.Taken = se.Capacity - 1
 	}
-	if err := s.checkBookable(se, window); err != nil {
+	if err := s.checkBookable(se, window, lead); err != nil {
 		return Booking{}, err
 	}
 	if nb.Payment == PayPlan && nb.MembershipID != nil {
@@ -365,7 +371,7 @@ func (s *Service) Hold(ctx context.Context, tx pgx.Tx, who *actor.Actor, in Book
 	if err != nil {
 		return Booking{}, Quote{}, err
 	}
-	if err := s.checkBookable(se, DefaultWindowDays); err != nil {
+	if err := s.checkBookable(se, DefaultWindowDays, s.minLead); err != nil {
 		return Booking{}, Quote{}, err
 	}
 	q, err := s.Price(ctx, tx, who, se, in.Email)
@@ -467,11 +473,11 @@ func (s *Service) Roster(ctx context.Context, who *actor.Actor, sessionID int64)
 }
 
 type StaffCreateInput struct {
-	UserID  *int64  `json:"userId"` // existing member, or…
-	Contact         // …a guest
-	Payment string  `json:"payment"` // staff | plan | free
-	Notes   string  `json:"notes"`
-	Force   bool    `json:"force"` // allow over capacity
+	UserID  *int64 `json:"userId"` // existing member, or…
+	Contact        // …a guest
+	Payment string `json:"payment"` // staff | plan | free
+	Notes   string `json:"notes"`
+	Force   bool   `json:"force"` // allow over capacity
 }
 
 func (s *Service) StaffCreate(ctx context.Context, who *actor.Actor, sessionID int64, in StaffCreateInput) (Booking, error) {
@@ -514,8 +520,8 @@ func (s *Service) StaffCreate(ctx context.Context, who *actor.Actor, sessionID i
 			if err != nil {
 				return err
 			}
-			if !m.HasCredit(se.StartsAt) {
-				return apperr.Fields(map[string]string{"payment": "El alumno no tiene un plan con clases disponibles."})
+			if !m.HasCredit(se.DisciplineID, se.StartsAt) {
+				return apperr.Fields(map[string]string{"payment": "El alumno no tiene un plan con clases disponibles para esta modalidad."})
 			}
 			nb.Payment, nb.MembershipID = PayPlan, &m.ID
 		default:
@@ -562,7 +568,7 @@ func (s *Service) StaffUpdate(ctx context.Context, who *actor.Actor, id int64, p
 			if err := authorizeSession(who, target); err != nil {
 				return err
 			}
-			if err := s.checkBookable(target, 3650); err != nil {
+			if err := s.checkBookable(target, 3650, 0); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE bookings SET session_id = $2, reminder_sent_at = NULL, updated_at = now() WHERE id = $1`, id, target.ID); err != nil {

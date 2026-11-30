@@ -27,16 +27,16 @@ type App struct {
 	Log  *slog.Logger
 	Pool *pgxpool.Pool
 
-	Users      *user.Service
-	Auth       *auth.Service
-	AuthHTTP   *auth.Handler
-	Catalog    *catalog.Service
-	Schedule   *schedule.Service
-	Members    *membership.Service
-	Push       *notify.Service
-	Bookings   *booking.Service
-	Payments   *payment.Service
-	Dashboard  *dashboard.Service
+	Users     *user.Service
+	Auth      *auth.Service
+	AuthHTTP  *auth.Handler
+	Catalog   *catalog.Service
+	Schedule  *schedule.Service
+	Members   *membership.Service
+	Push      *notify.Service
+	Bookings  *booking.Service
+	Payments  *payment.Service
+	Dashboard *dashboard.Service
 }
 
 // New connects to the database, runs migrations and builds every service.
@@ -53,13 +53,13 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	a := &App{Cfg: cfg, Log: log, Pool: pool}
 	a.Users = user.NewService(pool)
 	a.Auth = auth.NewService(pool, a.Users, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL)
-	a.AuthHTTP = auth.NewHandler(a.Auth, a.Users, log, cfg.CookieSecure, cfg.CookieDomain)
+	a.AuthHTTP = auth.NewHandler(a.Auth, a.Users, log, cfg.CookieSecure, cfg.CookieDomain, cfg.CookieSameSite)
 	a.Catalog = catalog.NewService(pool)
 	a.Schedule = schedule.NewService(pool, cfg.Timezone)
 	a.Members = membership.NewService(pool, a.Catalog)
 	a.Push = notify.NewService(pool, log, cfg.VAPIDPublicKey, cfg.VAPIDPrivateKey, cfg.VAPIDSubject)
 	a.Bookings = booking.NewService(pool, log, a.Schedule, a.Members, a.Push, booking.Options{
-		Hold: cfg.BookingHold, CancelLimit: cfg.CancelLimit, ReminderBefore: cfg.ReminderBefore,
+		Hold: cfg.BookingHold, CancelLimit: cfg.CancelLimit, MinLead: cfg.BookingMinLead, ReminderBefore: cfg.ReminderBefore,
 	})
 	a.Payments = payment.NewService(pool, log, a.Bookings, a.Members, a.Catalog, a.Push, payment.Options{
 		Providers: cfg.PaymentProviders, WebpayEnv: cfg.WebpayEnv, WebpayCommerce: cfg.WebpayCommerce, WebpaySecret: cfg.WebpayAPISecret,

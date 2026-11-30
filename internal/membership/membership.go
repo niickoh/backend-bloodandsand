@@ -13,29 +13,32 @@ import (
 )
 
 type Membership struct {
-	ID           int64     `json:"id"`
-	UserID       int64     `json:"userId"`
-	PlanID       *int64    `json:"planId"`
-	PlanName     string    `json:"planName"`
-	CreditsTotal *int      `json:"creditsTotal"`
-	CreditsLeft  *int      `json:"creditsLeft"` // nil = unlimited
-	StartsAt     time.Time `json:"startsAt"`
-	EndsAt       time.Time `json:"endsAt"`
-	Status       string    `json:"status"`
-	OrderID      *int64    `json:"orderId"`
-	CreatedAt    time.Time `json:"createdAt"`
+	ID            int64     `json:"id"`
+	UserID        int64     `json:"userId"`
+	PlanID        *int64    `json:"planId"`
+	PlanName      string    `json:"planName"`
+	CreditsTotal  *int      `json:"creditsTotal"`
+	CreditsLeft   *int      `json:"creditsLeft"` // nil = unlimited
+	StartsAt      time.Time `json:"startsAt"`
+	EndsAt        time.Time `json:"endsAt"`
+	Status        string    `json:"status"`
+	OrderID       *int64    `json:"orderId"`
+	CreatedAt     time.Time `json:"createdAt"`
+	DisciplineID  *int64    `json:"disciplineId"`  // plan only books this modality; nil = any
+	RecoverCredit bool      `json:"recoverCredit"` // false = a cancelled class is never given back
 }
 
-// HasCredit reports whether a class can be booked with it right now.
-func (m *Membership) HasCredit(at time.Time) bool {
-	return m != nil && m.Status == "active" && !at.After(m.EndsAt) && (m.CreditsLeft == nil || *m.CreditsLeft > 0)
+// HasCredit reports whether a class of this discipline can be booked with it.
+func (m *Membership) HasCredit(disciplineID int64, at time.Time) bool {
+	return m != nil && m.Status == "active" && !at.After(m.EndsAt) && (m.CreditsLeft == nil || *m.CreditsLeft > 0) &&
+		(m.DisciplineID == nil || *m.DisciplineID == disciplineID)
 }
 
-const cols = `id, user_id, plan_id, plan_name, credits_total, credits_left, starts_at, ends_at, status, order_id, created_at`
+const cols = `id, user_id, plan_id, plan_name, credits_total, credits_left, starts_at, ends_at, status, order_id, created_at, discipline_id, recover_credit`
 
 func scan(r interface{ Scan(...any) error }) (*Membership, error) {
 	var m Membership
-	err := r.Scan(&m.ID, &m.UserID, &m.PlanID, &m.PlanName, &m.CreditsTotal, &m.CreditsLeft, &m.StartsAt, &m.EndsAt, &m.Status, &m.OrderID, &m.CreatedAt)
+	err := r.Scan(&m.ID, &m.UserID, &m.PlanID, &m.PlanName, &m.CreditsTotal, &m.CreditsLeft, &m.StartsAt, &m.EndsAt, &m.Status, &m.OrderID, &m.CreatedAt, &m.DisciplineID, &m.RecoverCredit)
 	return &m, err
 }
 
@@ -44,7 +47,9 @@ type Service struct {
 	catalog *catalog.Service
 }
 
-func NewService(pool *pgxpool.Pool, cat *catalog.Service) *Service { return &Service{pool: pool, catalog: cat} }
+func NewService(pool *pgxpool.Pool, cat *catalog.Service) *Service {
+	return &Service{pool: pool, catalog: cat}
+}
 
 // Current returns the user's active, unexpired membership (the newest), or nil.
 func (s *Service) Current(ctx context.Context, q db.Querier, userID int64, lock bool) (*Membership, error) {
@@ -82,9 +87,9 @@ func (s *Service) Grant(ctx context.Context, q db.Querier, userID int64, plan ca
 		return nil, err
 	}
 	now := time.Now()
-	return scan(q.QueryRow(ctx, `INSERT INTO memberships (user_id, plan_id, plan_name, credits_total, credits_left, starts_at, ends_at, order_id)
-		VALUES ($1, $2, $3, $4, $4, $5, $6, $7) RETURNING `+cols,
-		userID, plan.ID, plan.Name, plan.Credits, now, now.AddDate(0, 0, plan.PeriodDays), orderID))
+	return scan(q.QueryRow(ctx, `INSERT INTO memberships (user_id, plan_id, plan_name, credits_total, credits_left, starts_at, ends_at, order_id, discipline_id, recover_credit)
+		VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9) RETURNING `+cols,
+		userID, plan.ID, plan.Name, plan.Credits, now, now.AddDate(0, 0, plan.PeriodDays), orderID, plan.DisciplineID, plan.RecoverCredit))
 }
 
 // UseCredit takes one class from a credit plan. Unlimited plans are untouched.

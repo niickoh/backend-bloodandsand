@@ -67,16 +67,13 @@ func (a *App) SeedDemo(ctx context.Context) error {
 		cap   int
 	}
 	week := []t{
-		{"funcional", 1, "07:00", "camila", 14}, {"box", 1, "08:30", "diego", 12}, {"evaluacion", 1, "11:00", "camila", 1},
-		{"fuerza", 1, "18:00", "tomas", 10}, {"box", 1, "19:30", "diego", 12}, {"funcional", 1, "20:45", "javi", 14},
-		{"fuerza", 2, "07:00", "tomas", 10}, {"funcional", 2, "09:00", "javi", 14}, {"evaluacion", 2, "17:00", "tomas", 1},
-		{"box", 2, "18:30", "diego", 12}, {"funcional", 2, "19:45", "camila", 14},
-		{"funcional", 3, "07:00", "camila", 14}, {"box", 3, "08:30", "diego", 12}, {"evaluacion", 3, "12:00", "camila", 1},
-		{"fuerza", 3, "18:00", "tomas", 10}, {"box", 3, "19:30", "diego", 12}, {"funcional", 3, "20:45", "javi", 14},
-		{"fuerza", 4, "07:00", "tomas", 10}, {"funcional", 4, "09:00", "javi", 14}, {"evaluacion", 4, "17:00", "tomas", 1},
-		{"box", 4, "18:30", "diego", 12}, {"fuerza", 4, "19:45", "tomas", 10},
-		{"funcional", 5, "07:00", "camila", 14}, {"box", 5, "08:30", "diego", 12}, {"fuerza", 5, "18:00", "tomas", 10}, {"box", 5, "19:30", "diego", 12},
-		{"evaluacion", 6, "09:00", "camila", 1}, {"box", 6, "10:00", "diego", 16}, {"funcional", 6, "11:15", "javi", 18},
+		// 1 a 1 = cupo 1, semi = cupo 3 (máximo del negocio)
+		{"personalizado", 1, "07:00", "camila", 1}, {"semi-personalizado", 1, "08:30", "diego", 3}, {"personalizado", 1, "18:00", "tomas", 1}, {"semi-personalizado", 1, "19:30", "javi", 3},
+		{"semi-personalizado", 2, "07:00", "tomas", 3}, {"personalizado", 2, "09:00", "javi", 1}, {"semi-personalizado", 2, "18:30", "diego", 3}, {"personalizado", 2, "19:45", "camila", 1},
+		{"personalizado", 3, "07:00", "camila", 1}, {"semi-personalizado", 3, "08:30", "diego", 3}, {"personalizado", 3, "18:00", "tomas", 1}, {"semi-personalizado", 3, "19:30", "javi", 3},
+		{"semi-personalizado", 4, "07:00", "tomas", 3}, {"personalizado", 4, "09:00", "javi", 1}, {"semi-personalizado", 4, "18:30", "diego", 3}, {"personalizado", 4, "19:45", "camila", 1},
+		{"personalizado", 5, "07:00", "camila", 1}, {"semi-personalizado", 5, "08:30", "diego", 3}, {"semi-personalizado", 5, "18:00", "tomas", 3},
+		{"semi-personalizado", 6, "10:00", "diego", 3}, {"personalizado", 6, "11:15", "javi", 1},
 	}
 	for _, x := range week {
 		coach := coaches[x.coach]

@@ -13,7 +13,9 @@ import (
 	"github.com/bloodandsand/backend/internal/app"
 	"github.com/bloodandsand/backend/internal/booking"
 	"github.com/bloodandsand/backend/internal/config"
+	"github.com/bloodandsand/backend/internal/platform/actor"
 	"github.com/bloodandsand/backend/internal/platform/apperr"
+	"github.com/bloodandsand/backend/internal/user"
 )
 
 // newApp builds the whole app against TEST_DATABASE_URL (a throwaway database; it gets truncated).
@@ -26,7 +28,7 @@ func newApp(t *testing.T) *app.App {
 	loc, _ := time.LoadLocation("America/Santiago")
 	cfg := config.Config{
 		DatabaseURL: url, JWTSecret: "test-secret-test-secret-test-secret!!", AccessTTL: time.Minute, RefreshTTL: time.Hour,
-		Timezone: loc, PaymentProviders: []string{"fake"}, BookingHold: 15 * time.Minute, CancelLimit: 3 * time.Hour,
+		Timezone: loc, PaymentProviders: []string{"fake"}, BookingHold: 15 * time.Minute, CancelLimit: 3 * time.Hour, BookingMinLead: 24 * time.Hour,
 		ReminderBefore: 2 * time.Hour, GenerateDaysAhead: 7,
 	}
 	ctx := context.Background()
@@ -131,5 +133,72 @@ func TestPaymentHoldIsReleasedOnFailure(t *testing.T) {
 	se, err := a.Schedule.Session(ctx, a.Pool, id, 0, false)
 	if err != nil || se.Taken != 0 {
 		t.Fatalf("el cupo debía liberarse: taken=%d err=%v", se.Taken, err)
+	}
+}
+
+func sessionAt(t *testing.T, a *app.App, slug string, in string) int64 {
+	t.Helper()
+	var id int64
+	err := a.Pool.QueryRow(context.Background(), `INSERT INTO class_sessions (discipline_id, starts_at, ends_at, capacity)
+		SELECT id, now() + $2::interval, now() + $2::interval + interval '1 hour', 3 FROM disciplines WHERE slug = $1 RETURNING id`, slug, in).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func wantCode(t *testing.T, err error, code string) {
+	t.Helper()
+	if e, ok := apperr.As(err); !ok || e.Code != code {
+		t.Fatalf("se esperaba %s, llegó %v", code, err)
+	}
+}
+
+// Reglas: reservar con 24 h de anticipación, una reserva por persona y clase, plan solo para su modalidad,
+// y la promo no devuelve clases al cancelar.
+func TestBusinessRules(t *testing.T) {
+	a := newApp(t)
+	ctx := context.Background()
+	c := booking.Contact{Name: "Ana Pérez", Email: "ana@correo.cl", Phone: "+56 9 1111 1111"}
+
+	_, err := a.Bookings.Quote(ctx, nil, sessionAt(t, a, "semi-personalizado", "20 hours"), c.Email)
+	wantCode(t, err, "too_late")
+
+	u, err := a.Users.Create(ctx, user.CreateInput{Email: c.Email, Password: "Clave-Segura-123", FullName: c.Name, Phone: c.Phone, Role: actor.RoleStudent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := &actor.Actor{ID: u.ID, Role: actor.RoleStudent, Email: u.Email}
+	promo, err := a.Catalog.PlanBySlug(ctx, "promo-20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Members.Grant(ctx, a.Pool, u.ID, promo, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Promo is semi only: a 1 a 1 class is not covered by it.
+	q, err := a.Bookings.Quote(ctx, who, sessionAt(t, a, "personalizado", "2 days"), "")
+	if err != nil || q.Payment == booking.PayPlan {
+		t.Fatalf("la promo no debía cubrir 1 a 1: %+v %v", q, err)
+	}
+
+	semi := sessionAt(t, a, "semi-personalizado", "2 days")
+	b, err := a.Bookings.Book(ctx, who, booking.BookInput{SessionID: semi, Contact: c})
+	if err != nil || b.Payment != booking.PayPlan {
+		t.Fatalf("semi con promo: %+v %v", b, err)
+	}
+	_, err = a.Bookings.Book(ctx, who, booking.BookInput{SessionID: semi, Contact: c})
+	wantCode(t, err, "already_booked")
+
+	if b.RefundsCredit {
+		t.Fatal("la promo no recupera clases")
+	}
+	if _, err := a.Bookings.CancelOwn(ctx, who, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	m, err := a.Members.Current(ctx, a.Pool, u.ID, false)
+	if err != nil || *m.CreditsLeft != 19 {
+		t.Fatalf("cancelar la promo no debía devolver la clase: %+v %v", m, err)
 	}
 }

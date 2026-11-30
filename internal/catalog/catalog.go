@@ -39,11 +39,13 @@ type Plan struct {
 	Sellable          bool     `json:"sellable"`
 	Active            bool     `json:"active"`
 	Sort              int      `json:"sort"`
+	DisciplineID      *int64   `json:"disciplineId"`  // only books this modality; nil = any class
+	RecoverCredit     bool     `json:"recoverCredit"` // false = cancelling never gives the class back
 }
 
 const (
 	discCols = `id, slug, name, tagline, short, description, duration_min, price, image, uses_credit, active, sort`
-	planCols = `id, slug, name, price, period_days, credits, booking_window_days, perks, featured, sellable, active, sort`
+	planCols = `id, slug, name, price, period_days, credits, booking_window_days, perks, featured, sellable, active, sort, discipline_id, recover_credit`
 )
 
 func scanDisc(r interface{ Scan(...any) error }) (Discipline, error) {
@@ -54,7 +56,7 @@ func scanDisc(r interface{ Scan(...any) error }) (Discipline, error) {
 
 func scanPlan(r interface{ Scan(...any) error }) (Plan, error) {
 	var p Plan
-	err := r.Scan(&p.ID, &p.Slug, &p.Name, &p.Price, &p.PeriodDays, &p.Credits, &p.BookingWindowDays, &p.Perks, &p.Featured, &p.Sellable, &p.Active, &p.Sort)
+	err := r.Scan(&p.ID, &p.Slug, &p.Name, &p.Price, &p.PeriodDays, &p.Credits, &p.BookingWindowDays, &p.Perks, &p.Featured, &p.Sellable, &p.Active, &p.Sort, &p.DisciplineID, &p.RecoverCredit)
 	return p, err
 }
 
@@ -179,13 +181,13 @@ func (s *Service) SavePlan(ctx context.Context, p Plan) (Plan, error) {
 	}
 	var row interface{ Scan(...any) error }
 	if p.ID == 0 {
-		row = s.pool.QueryRow(ctx, `INSERT INTO plans (slug, name, price, period_days, credits, booking_window_days, perks, featured, sellable, active, sort)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING `+planCols,
-			p.Slug, p.Name, p.Price, p.PeriodDays, p.Credits, p.BookingWindowDays, p.Perks, p.Featured, p.Sellable, p.Active, p.Sort)
+		row = s.pool.QueryRow(ctx, `INSERT INTO plans (slug, name, price, period_days, credits, booking_window_days, perks, featured, sellable, active, sort, discipline_id, recover_credit)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING `+planCols,
+			p.Slug, p.Name, p.Price, p.PeriodDays, p.Credits, p.BookingWindowDays, p.Perks, p.Featured, p.Sellable, p.Active, p.Sort, p.DisciplineID, p.RecoverCredit)
 	} else {
 		row = s.pool.QueryRow(ctx, `UPDATE plans SET slug=$2, name=$3, price=$4, period_days=$5, credits=$6, booking_window_days=$7,
-			perks=$8, featured=$9, sellable=$10, active=$11, sort=$12 WHERE id=$1 RETURNING `+planCols,
-			p.ID, p.Slug, p.Name, p.Price, p.PeriodDays, p.Credits, p.BookingWindowDays, p.Perks, p.Featured, p.Sellable, p.Active, p.Sort)
+			perks=$8, featured=$9, sellable=$10, active=$11, sort=$12, discipline_id=$13, recover_credit=$14 WHERE id=$1 RETURNING `+planCols,
+			p.ID, p.Slug, p.Name, p.Price, p.PeriodDays, p.Credits, p.BookingWindowDays, p.Perks, p.Featured, p.Sellable, p.Active, p.Sort, p.DisciplineID, p.RecoverCredit)
 	}
 	out, err := scanPlan(row)
 	switch {

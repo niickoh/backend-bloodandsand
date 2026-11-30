@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -16,12 +17,13 @@ type Config struct {
 
 	DatabaseURL string
 
-	JWTSecret     string
-	AccessTTL     time.Duration
-	RefreshTTL    time.Duration
-	CookieSecure  bool
-	CookieDomain  string
-	AllowedOrigin []string
+	JWTSecret      string
+	AccessTTL      time.Duration
+	RefreshTTL     time.Duration
+	CookieSecure   bool
+	CookieDomain   string
+	CookieSameSite http.SameSite // COOKIE_SAMESITE: lax (default) | strict | none
+	AllowedOrigin  []string
 
 	FrontendURL  string // where users are sent back after paying, e.g. https://bloodandsand.cl
 	PublicAPIURL string // public base of this API, used for payment callbacks
@@ -33,20 +35,21 @@ type Config struct {
 
 	PaymentProviders []string // fake, webpay, mercadopago
 
-	WebpayEnv         string // integration | production
-	WebpayCommerce    string
-	WebpayAPISecret   string
-	MPAccessToken     string
-	MPWebhookSecret   string
-	MPSandbox         bool
+	WebpayEnv       string // integration | production
+	WebpayCommerce  string
+	WebpayAPISecret string
+	MPAccessToken   string
+	MPWebhookSecret string
+	MPSandbox       bool
 
 	VAPIDPublicKey  string
 	VAPIDPrivateKey string
 	VAPIDSubject    string
 
-	BookingHold      time.Duration // seat held while a payment is pending
-	CancelLimit      time.Duration // members recover the credit when cancelling earlier than this
-	ReminderBefore   time.Duration
+	BookingHold       time.Duration // seat held while a payment is pending
+	CancelLimit       time.Duration // members recover the credit when cancelling earlier than this
+	BookingMinLead    time.Duration // members must book at least this long before the class starts
+	ReminderBefore    time.Duration
 	GenerateDaysAhead int
 }
 
@@ -83,12 +86,27 @@ func Load() (Config, error) {
 		VAPIDSubject:      get("VAPID_SUBJECT", "mailto:hola@bloodandsand.cl"),
 		BookingHold:       duration("BOOKING_HOLD", 15*time.Minute),
 		CancelLimit:       duration("CANCEL_LIMIT", 3*time.Hour),
+		BookingMinLead:    duration("BOOKING_MIN_LEAD", 24*time.Hour),
 		ReminderBefore:    duration("REMINDER_BEFORE", 2*time.Hour),
 		GenerateDaysAhead: integer("GENERATE_DAYS_AHEAD", 21),
 	}
 	c.CookieSecure = boolean("COOKIE_SECURE", c.IsProduction())
 
 	var errs []error
+	switch strings.ToLower(get("COOKIE_SAMESITE", "lax")) {
+	case "lax":
+		c.CookieSameSite = http.SameSiteLaxMode
+	case "strict":
+		c.CookieSameSite = http.SameSiteStrictMode
+	case "none":
+		c.CookieSameSite = http.SameSiteNoneMode
+		if !c.CookieSecure {
+			errs = append(errs, errors.New("COOKIE_SAMESITE=none requiere COOKIE_SECURE=true (HTTPS)"))
+		}
+	default:
+		errs = append(errs, errors.New("COOKIE_SAMESITE debe ser lax, strict o none"))
+	}
+
 	if c.DatabaseURL == "" {
 		errs = append(errs, errors.New("DATABASE_URL es obligatorio"))
 	}

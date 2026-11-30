@@ -25,14 +25,15 @@ type Handler struct {
 	log        *slog.Logger
 	secure     bool
 	domain     string
+	sameSite   http.SameSite
 	accessTTL  time.Duration
 	refreshTTL time.Duration
 	limiter    *httpx.RateLimiter
 }
 
-func NewHandler(svc *Service, users *user.Service, log *slog.Logger, secure bool, domain string) *Handler {
+func NewHandler(svc *Service, users *user.Service, log *slog.Logger, secure bool, domain string, sameSite http.SameSite) *Handler {
 	return &Handler{
-		svc: svc, users: users, log: log, secure: secure, domain: domain,
+		svc: svc, users: users, log: log, secure: secure, domain: domain, sameSite: sameSite,
 		accessTTL: svc.accessTTL, refreshTTL: svc.refreshTTL,
 		limiter: httpx.NewRateLimiter(10, 5), // 10 attempts per minute per IP, bursts of 5
 	}
@@ -51,14 +52,14 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 
 func (h *Handler) setCookies(w http.ResponseWriter, s *Session) {
 	http.SetCookie(w, &http.Cookie{Name: accessCookie, Value: s.AccessToken, Path: "/", Domain: h.domain,
-		MaxAge: int(h.accessTTL.Seconds()), HttpOnly: true, Secure: h.secure, SameSite: http.SameSiteLaxMode})
+		MaxAge: int(h.accessTTL.Seconds()), HttpOnly: true, Secure: h.secure, SameSite: h.sameSite})
 	http.SetCookie(w, &http.Cookie{Name: refreshCookie, Value: s.RefreshToken, Path: refreshPath, Domain: h.domain,
-		MaxAge: int(h.refreshTTL.Seconds()), HttpOnly: true, Secure: h.secure, SameSite: http.SameSiteLaxMode})
+		MaxAge: int(h.refreshTTL.Seconds()), HttpOnly: true, Secure: h.secure, SameSite: h.sameSite})
 }
 
 func (h *Handler) clearCookies(w http.ResponseWriter) {
 	for name, path := range map[string]string{accessCookie: "/", refreshCookie: refreshPath} {
-		http.SetCookie(w, &http.Cookie{Name: name, Path: path, Domain: h.domain, MaxAge: -1, HttpOnly: true, Secure: h.secure, SameSite: http.SameSiteLaxMode})
+		http.SetCookie(w, &http.Cookie{Name: name, Path: path, Domain: h.domain, MaxAge: -1, HttpOnly: true, Secure: h.secure, SameSite: h.sameSite})
 	}
 }
 

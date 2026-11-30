@@ -50,6 +50,26 @@ type Session struct {
 // ActiveBookingSQL is the condition for a booking that occupies a seat.
 const ActiveBookingSQL = `(b.status IN ('confirmed', 'attended') OR (b.status = 'pending_payment' AND b.hold_expires_at > now()))`
 
+// closeKeptSQL (append a WHERE condition on $1) detaches sessions that stay only because they have bookings:
+// no seats beyond the people already in, and cancelled when nobody active is left.
+const closeKeptSQL = `UPDATE class_sessions s SET template_id = NULL, updated_at = now(),
+	capacity = GREATEST(1, (SELECT count(*) FROM bookings b WHERE b.session_id = s.id AND ` + ActiveBookingSQL + `)),
+	status = CASE WHEN EXISTS (SELECT 1 FROM bookings b WHERE b.session_id = s.id AND ` + ActiveBookingSQL + `) THEN status ELSE 'cancelled' END
+	WHERE `
+
+// checkFreeSlot keeps one class per modality and time, so seats in a block are never offered twice.
+func (s *Service) checkFreeSlot(ctx context.Context, q db.Querier, disciplineID int64, start time.Time, exceptID int64) error {
+	var busy bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM class_sessions WHERE discipline_id = $1 AND starts_at = $2 AND status = 'scheduled' AND id <> $3)`,
+		disciplineID, start, exceptID).Scan(&busy); err != nil {
+		return err
+	}
+	if busy {
+		return apperr.Conflict("slot_taken", "Ya hay una clase de esta modalidad a esa hora. Edita esa clase o elige otra hora.")
+	}
+	return nil
+}
+
 type Service struct {
 	pool *pgxpool.Pool
 	loc  *time.Location
@@ -114,12 +134,22 @@ func (in *TemplateInput) validate() error {
 	return fe.Err()
 }
 
-func (s *Service) checkCoach(ctx context.Context, q db.Querier, coachID *int64) error {
-	if coachID == nil {
-		return nil
+// checkCoach validates the chosen coach. With none chosen, the first active admin takes the class
+// until a coach is set, so every class shows up in someone's agenda.
+func (s *Service) checkCoach(ctx context.Context, q db.Querier, coachID **int64) error {
+	if *coachID == nil {
+		var id int64
+		err := q.QueryRow(ctx, `SELECT id FROM users WHERE role = 'admin' AND active ORDER BY id LIMIT 1`).Scan(&id)
+		if db.NoRows(err) {
+			return nil
+		}
+		if err == nil {
+			*coachID = &id
+		}
+		return err
 	}
 	var role string
-	err := q.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 AND active`, *coachID).Scan(&role)
+	err := q.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 AND active`, **coachID).Scan(&role)
 	if db.NoRows(err) || (err == nil && role != "coach" && role != "admin") {
 		return apperr.Fields(map[string]string{"coachId": "Elige un coach activo."})
 	}
@@ -130,7 +160,7 @@ func (s *Service) CreateTemplate(ctx context.Context, in TemplateInput) (Templat
 	if err := in.validate(); err != nil {
 		return Template{}, err
 	}
-	if err := s.checkCoach(ctx, s.pool, in.CoachID); err != nil {
+	if err := s.checkCoach(ctx, s.pool, &in.CoachID); err != nil {
 		return Template{}, err
 	}
 	var id int64
@@ -154,7 +184,7 @@ func (s *Service) UpdateTemplate(ctx context.Context, id int64, in TemplateInput
 	}
 	kept := 0
 	err := db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := s.checkCoach(ctx, tx, in.CoachID); err != nil {
+		if err := s.checkCoach(ctx, tx, &in.CoachID); err != nil {
 			return err
 		}
 		var oldWeekday int
@@ -183,8 +213,8 @@ func (s *Service) UpdateTemplate(ctx context.Context, id int64, in TemplateInput
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM class_sessions WHERE `+future, id).Scan(&kept); err != nil {
 				return err
 			}
-			// Detach the kept ones so the generator can create the new slot.
-			if _, err := tx.Exec(ctx, `UPDATE class_sessions SET template_id = NULL WHERE `+future, id); err != nil {
+			// Detach and close the kept ones: their students keep the seat, but the old time is no longer offered.
+			if _, err := tx.Exec(ctx, closeKeptSQL+future, id); err != nil {
 				return err
 			}
 		}
@@ -209,6 +239,9 @@ func (s *Service) DeleteTemplate(ctx context.Context, id int64) (int, error) {
 			return err
 		}
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM class_sessions WHERE template_id = $1 AND starts_at > now() AND status = 'scheduled'`, id).Scan(&kept); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, closeKeptSQL+`template_id = $1 AND starts_at > now() AND status = 'scheduled'`, id); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `DELETE FROM class_templates WHERE id = $1`, id)
@@ -258,8 +291,17 @@ func (s *Service) Generate(ctx context.Context, days int) (int, error) {
 				continue
 			}
 			end := start.Add(time.Duration(durations[t.DisciplineID]) * time.Minute)
-			batch.Queue(`INSERT INTO class_sessions (template_id, discipline_id, coach_id, starts_at, ends_at, capacity)
-				VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (template_id, starts_at) WHERE template_id IS NOT NULL DO NOTHING`,
+			// A loose class of the same modality already at this time (kept after a change, or created by hand)
+			// becomes this slot: one class per block, its booked students count against the template's seats.
+			batch.Queue(`UPDATE class_sessions s SET template_id = $1, slot_at = $3, coach_id = $4, updated_at = now(),
+					capacity = GREATEST($5, (SELECT count(*) FROM bookings b WHERE b.session_id = s.id AND `+ActiveBookingSQL+`))
+				WHERE s.id = (SELECT id FROM class_sessions WHERE template_id IS NULL AND discipline_id = $2 AND starts_at = $3 AND status = 'scheduled' ORDER BY id LIMIT 1)
+				AND NOT EXISTS (SELECT 1 FROM class_sessions WHERE template_id = $1 AND slot_at = $3)`,
+				t.ID, t.DisciplineID, start, t.CoachID, t.Capacity)
+			batch.Queue(`INSERT INTO class_sessions (template_id, slot_at, discipline_id, coach_id, starts_at, ends_at, capacity)
+				SELECT $1, $4, $2, $3, $4, $5, $6
+				WHERE NOT EXISTS (SELECT 1 FROM class_sessions WHERE discipline_id = $2 AND starts_at = $4 AND status = 'scheduled')
+				ON CONFLICT (template_id, slot_at) WHERE template_id IS NOT NULL DO NOTHING`,
 				t.ID, t.DisciplineID, t.CoachID, start, end, t.Capacity)
 		}
 	}
@@ -371,7 +413,10 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (Session, 
 	if start.Before(time.Now()) {
 		return Session{}, apperr.Fields(map[string]string{"date": "La clase debe ser en el futuro."})
 	}
-	if err := s.checkCoach(ctx, s.pool, in.CoachID); err != nil {
+	if err := s.checkCoach(ctx, s.pool, &in.CoachID); err != nil {
+		return Session{}, err
+	}
+	if err := s.checkFreeSlot(ctx, s.pool, in.DisciplineID, start, 0); err != nil {
 		return Session{}, err
 	}
 	var id int64
@@ -418,6 +463,11 @@ func (s *Service) UpdateSession(ctx context.Context, q db.Querier, id int64, p S
 			return cur, false, err
 		}
 		moved = !start.Equal(cur.StartsAt)
+		if moved {
+			if err := s.checkFreeSlot(ctx, q, cur.DisciplineID, start, id); err != nil {
+				return cur, false, err
+			}
+		}
 	}
 	capacity := cur.Capacity
 	if p.Capacity != nil {
@@ -430,8 +480,11 @@ func (s *Service) UpdateSession(ctx context.Context, q db.Querier, id int64, p S
 	if p.CoachID != nil {
 		if *p.CoachID == 0 {
 			coach = nil
+			if err := s.checkCoach(ctx, q, &coach); err != nil {
+				return cur, false, err
+			}
 		} else {
-			if err := s.checkCoach(ctx, q, p.CoachID); err != nil {
+			if err := s.checkCoach(ctx, q, &p.CoachID); err != nil {
 				return cur, false, err
 			}
 			coach = p.CoachID
