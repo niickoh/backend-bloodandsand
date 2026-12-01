@@ -84,25 +84,18 @@ func TestConcurrentBookingsRespectCapacity(t *testing.T) {
 	}
 }
 
-func TestFirstClassFreeThenPaid(t *testing.T) {
+// No free first class: a newcomer pays the class (or uses a plan); free booking is refused.
+func TestNewcomerPaysClass(t *testing.T) {
 	a := newApp(t)
 	ctx := context.Background()
-	s1 := sessionWithCapacity(t, a, "box", 10)
-	s2 := sessionWithCapacity(t, a, "fuerza", 10)
+	s1 := sessionAt(t, a, "personalizado", "2 days")
 	c := booking.Contact{Name: "Ana Pérez", Email: "ana@correo.cl", Phone: "+56 9 1111 1111"}
 
 	q, err := a.Bookings.Quote(ctx, nil, s1, c.Email)
-	if err != nil || q.Payment != booking.PayFree {
-		t.Fatalf("primera clase: %+v %v", q, err)
+	if err != nil || q.Payment != booking.PayPaid || q.Amount != 35000 {
+		t.Fatalf("la primera clase debía pagarse: %+v %v", q, err)
 	}
-	if _, err := a.Bookings.Book(ctx, nil, booking.BookInput{SessionID: s1, Contact: c}); err != nil {
-		t.Fatal(err)
-	}
-	q, err = a.Bookings.Quote(ctx, nil, s2, "ANA@correo.cl") // email match is case-insensitive
-	if err != nil || q.Payment != booking.PayPaid || q.Amount != 8000 {
-		t.Fatalf("segunda clase debía pagarse: %+v %v", q, err)
-	}
-	if _, err := a.Bookings.Book(ctx, nil, booking.BookInput{SessionID: s2, Contact: c}); err == nil {
+	if _, err := a.Bookings.Book(ctx, nil, booking.BookInput{SessionID: s1, Contact: c}); err == nil {
 		t.Fatal("Book debía rechazar una clase pagada")
 	}
 }
@@ -111,12 +104,7 @@ func TestPaymentHoldIsReleasedOnFailure(t *testing.T) {
 	a := newApp(t)
 	ctx := context.Background()
 	id := sessionWithCapacity(t, a, "box", 1)
-	// Use up the free first class so the next one requires payment.
-	other := sessionWithCapacity(t, a, "fuerza", 5)
 	c := booking.Contact{Name: "Luis Soto", Email: "luis@correo.cl", Phone: "+56 9 2222 2222"}
-	if _, err := a.Bookings.Book(ctx, nil, booking.BookInput{SessionID: other, Contact: c}); err != nil {
-		t.Fatal(err)
-	}
 
 	co, err := a.Payments.CheckoutClass(ctx, nil, paymentInput(id, c))
 	if err != nil {

@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bloodandsand/backend/internal/booking"
 	"github.com/bloodandsand/backend/internal/schedule"
 )
 
@@ -46,8 +45,9 @@ func TestScheduleChangesKeepOneClassPerBlock(t *testing.T) {
 	if err := a.Pool.QueryRow(ctx, `SELECT id FROM class_sessions WHERE template_id = $1 AND starts_at = $2`, tpl.ID, at("10:00")).Scan(&sid); err != nil {
 		t.Fatal(err)
 	}
+	// Two students already in (as the coach would add them).
 	for _, email := range []string{"uno@correo.cl", "dos@correo.cl"} {
-		if _, err := a.Bookings.Book(ctx, nil, booking.BookInput{SessionID: sid, Contact: booking.Contact{Name: "Alumno Prueba", Email: email, Phone: "+56 9 1111 1111"}}); err != nil {
+		if _, err := a.Pool.Exec(ctx, `INSERT INTO bookings (code, session_id, name, email, status, payment) VALUES ($1, $2, 'Alumno Prueba', $1, 'confirmed', 'staff')`, email, sid); err != nil {
 			t.Fatal(err)
 		}
 	}

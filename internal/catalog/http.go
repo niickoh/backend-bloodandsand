@@ -49,10 +49,11 @@ func (s *Service) Routes(rt httpx.Router) {
 		if err != nil {
 			return err
 		}
-		if err := s.DeleteDiscipline(r.Context(), id); err != nil {
+		archived, err := s.DeleteDiscipline(r.Context(), id)
+		if err != nil {
 			return err
 		}
-		return httpx.NoContent(w)
+		return httpx.OK(w, map[string]bool{"archived": archived})
 	})
 
 	rt.Admin("GET /api/admin/plans", func(w http.ResponseWriter, r *http.Request) error {

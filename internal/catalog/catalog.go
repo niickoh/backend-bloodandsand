@@ -3,11 +3,13 @@ package catalog
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strings"
 
 	"github.com/bloodandsand/backend/internal/platform/apperr"
 	"github.com/bloodandsand/backend/internal/platform/db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -65,7 +67,7 @@ type Service struct{ pool *pgxpool.Pool }
 func NewService(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 
 func (s *Service) Disciplines(ctx context.Context, onlyActive bool) ([]Discipline, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+discCols+` FROM disciplines WHERE NOT $1 OR active ORDER BY sort, id`, onlyActive)
+	rows, err := s.pool.Query(ctx, `SELECT `+discCols+` FROM disciplines WHERE NOT archived AND (NOT $1 OR active) ORDER BY sort, id`, onlyActive)
 	if err != nil {
 		return nil, err
 	}
@@ -200,15 +202,49 @@ func (s *Service) SavePlan(ctx context.Context, p Plan) (Plan, error) {
 }
 
 // Delete* only succeed for unused rows; used ones should be deactivated instead.
-func (s *Service) DeleteDiscipline(ctx context.Context, id int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM disciplines WHERE id = $1`, id)
-	if db.IsForeignKeyViolation(err) {
-		return apperr.Conflict("in_use", "Esta disciplina tiene clases asociadas. Desactívala en vez de eliminarla.")
-	}
-	if err == nil && tag.RowsAffected() == 0 {
-		return apperr.NotFound("La disciplina")
-	}
-	return err
+// DeleteDiscipline removes its weekly timetable and its classes with nobody in them. If history remains
+// (past classes, bookings, plans or memberships), it is archived instead: gone from the panel and the site,
+// history intact. Returns archived=true in that case. Future classes with students must be cancelled first.
+func (s *Service) DeleteDiscipline(ctx context.Context, id int64) (archived bool, err error) {
+	err = db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM disciplines WHERE id = $1 AND NOT archived)`, id).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return apperr.NotFound("La disciplina")
+		}
+		var booked int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM class_sessions s WHERE s.discipline_id = $1 AND s.starts_at > now() AND s.status = 'scheduled'
+			AND EXISTS (SELECT 1 FROM bookings b WHERE b.session_id = s.id AND b.status IN ('pending_payment', 'confirmed'))`, id).Scan(&booked); err != nil {
+			return err
+		}
+		if booked > 0 {
+			return apperr.Conflict("in_use", fmt.Sprintf("Tiene %d clases próximas con alumnos reservados. Cancélalas en Clases y vuelve a intentarlo.", booked))
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM class_templates WHERE discipline_id = $1`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM class_sessions s WHERE s.discipline_id = $1 AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.session_id = s.id)`, id); err != nil {
+			return err
+		}
+		// Plans for it stop selling (a NULL modality would mean "any class").
+		if _, err := tx.Exec(ctx, `UPDATE plans SET active = FALSE, featured = FALSE WHERE discipline_id = $1`, id); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM class_sessions WHERE discipline_id = $1)
+			OR EXISTS (SELECT 1 FROM plans WHERE discipline_id = $1) OR EXISTS (SELECT 1 FROM memberships WHERE discipline_id = $1)`, id).Scan(&archived); err != nil {
+			return err
+		}
+		if archived {
+			// Free the slug so a new discipline can reuse it.
+			_, err := tx.Exec(ctx, `UPDATE disciplines SET archived = TRUE, active = FALSE, slug = slug || '-archivada-' || id WHERE id = $1`, id)
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM disciplines WHERE id = $1`, id)
+		return err
+	})
+	return archived, err
 }
 
 func (s *Service) DeletePlan(ctx context.Context, id int64) error {

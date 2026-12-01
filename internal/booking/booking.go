@@ -191,30 +191,7 @@ func (s *Service) Price(ctx context.Context, q db.Querier, who *actor.Actor, se 
 			return Quote{Payment: PayPlan, Reason: reason, MembershipID: &m.ID}, nil
 		}
 	}
-	first, err := s.isFirstClass(ctx, q, who, email)
-	if err != nil {
-		return Quote{}, err
-	}
-	if first {
-		return Quote{Payment: PayFree, Reason: "Tu primera clase es gratis."}, nil
-	}
 	return Quote{Payment: PayPaid, Amount: se.Price, Reason: "Clase suelta."}, nil
-}
-
-// isFirstClass: nobody with this account or email has a paid-discipline booking that wasn't cancelled.
-func (s *Service) isFirstClass(ctx context.Context, q db.Querier, who *actor.Actor, email string) (bool, error) {
-	var uid int64
-	if who != nil {
-		uid = who.ID
-		if email == "" {
-			email = who.Email
-		}
-	}
-	var exists bool
-	err := q.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM bookings b JOIN class_sessions s ON s.id = b.session_id JOIN disciplines d ON d.id = s.discipline_id
-		WHERE d.price > 0 AND b.status <> 'cancelled' AND (b.user_id = $1 OR ($2 <> '' AND lower(b.email) = lower($2))))`, uid, email).Scan(&exists)
-	return !exists, err
 }
 
 func (s *Service) Quote(ctx context.Context, who *actor.Actor, sessionID int64, email string) (Quote, error) {
